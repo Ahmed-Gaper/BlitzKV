@@ -16,13 +16,22 @@ My notes and "why did I do it this way" answers from building mini-redis.
     *   *Prevents leaks:* Makes sure OS file descriptors and memory get freed.
 
 ### Level 2: Read Raw Bytes
-The `io.Reader` interface (which `net.Conn` implements) is one of the most important abstractions in Go. Its docs are basically a contract that every implementation must follow. Here's what matters:
-*   **Buffer size is your call.** You pick the size (e.g. `make([]byte, 1024)`). If the incoming data is bigger, `Read` fills the buffer to capacity and returns. The rest stays in the OS buffer waiting for the next `Read` call.
-*   **Always process `n` bytes before checking `err`.** Both can come back at the same time — for example, a connection might drop mid-read, giving you some data *and* an error. The last chunk of data might arrive together with `io.EOF`, or the EOF might show up on the next `Read`.
-*   **`Read()` blocks** until data shows up, the connection closes, or a timeout hits. It won't return early with nothing.
-*   **TCP is a byte stream, not a message protocol.** TCP guarantees byte order and delivery, but it has no idea where one message ends and the next starts. It can merge `"hello"` and `"world"` into one `"helloworld"` read, or split `"hello"` into `"he"` and `"llo"` across two reads. That's why you need app-level framing (like RESP, or newlines, or length prefixes) to figure out message boundaries yourself.
+The `io.Reader` interface (which `net.Conn` implements) is a contract every implementation follows. What matters:
+*   **You pick the buffer size.** If the data is bigger, `Read` fills the buffer and the rest waits in the OS buffer for the next `Read`.
+*   **Process `n` bytes before checking `err`.** Both can come back together (e.g. the last chunk arrives with `io.EOF`).
+*   **`Read()` blocks** until data arrives, the connection closes, or a timeout hits.
+*   **TCP is a byte stream, not messages.** `"hello"` + `"world"` can arrive as `"helloworld"`, or `"hello"` as `"he"` + `"llo"`. So you need app-level framing (RESP, newlines, length prefixes).
 
 *Note: I'm grouping all network errors together for now to keep the code simple.*
 
+*TODO: the `PING` check in Level 7 only works because the message is tiny and arrives in one `Read`. Proper framing (e.g. `bufio.Reader` with `ReadString('\n')`, or RESP in Part 2) is needed before relying on this.*
+
 ### Level 3: Handle Disconnects Cleanly
-*   **EOF is not an error.** When the client closes the connection, `Read` returns `io.EOF`. This isn't a crash or a bug — it's the normal signal that says "the other side is done talking." We handle it by breaking out of the read loop and letting the `defer` block clean up the socket. Ignoring it leads to resource leaks down the line.
+*   **EOF is not an error.** When the client closes the connection, `Read` returns `io.EOF`. This isn't a crash or a bug, it's the normal signal that says "the other side is done talking." We handle it by breaking out of the read loop and letting the `defer` block clean up the socket. Ignoring it leads to resource leaks down the line.
+
+### Level 4: Accept Loop
+The accept loop is `for { conn, err := ln.Accept() ... }`. The question is: when `Accept()` returns an error, should the server stop or keep going?
+*   **`net.ErrClosed` → stop.** It means the listener was closed on purpose. We exit the loop and `return nil`, because a planned shutdown isn't a failure and shouldn't reach `log.Fatal`. *(Nothing closes the listener yet, so this branch is unused until graceful shutdown is added in Part 10.)*
+*   **Any other error → keep going.** These are usually temporary problems, like running out of file descriptors. We log the error and `continue`, so one failed `Accept()` doesn't kill the server or the clients it already has.
+*   **CPU protection → sleep before retrying.** If the error doesn't go away, `Accept()` returns the same error instantly on every call. Without a pause the loop becomes: fail → log → retry → fail → log → retry, thousands of times per second. That pins a CPU core at 100% and floods the logs. A short `time.Sleep(100 * time.Millisecond)` caps it at about 10 retries per second, which gives the system time to recover.
+*   **One client at a time (for now).** The next `Accept()` only runs after the current client disconnects. A second `nc` still connects, because the OS finishes the TCP handshake and queues it, but it gets no reply until the first client leaves. Level 5 (goroutine per connection) fixes this.

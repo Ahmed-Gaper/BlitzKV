@@ -1,11 +1,13 @@
 package main
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
 	"log"
 	"net"
+	"time"
 )
 
 const (
@@ -26,18 +28,22 @@ func run() error {
 	}
 	log.Printf("listening on %s", ln.Addr())
 
-	conn, err := ln.Accept()
-	if err != nil {
-		ln.Close()
-		return fmt.Errorf("accept: %w", err)
+	for {
+		conn, err := ln.Accept()
+
+		if errors.Is(err, net.ErrClosed) {
+			return nil
+		}
+
+		if err != nil {
+			log.Printf("error: %v", err)
+			time.Sleep(100 * time.Millisecond)
+			continue
+		}
+		handleConnection(conn)
+
 	}
 
-	if err := ln.Close(); err != nil {
-		log.Printf("close listener: %v", err)
-	}
-
-	handleConnection(conn)
-	return nil
 }
 
 func handleConnection(conn net.Conn) {
@@ -54,6 +60,24 @@ func handleConnection(conn net.Conn) {
 		n, err := conn.Read(buf)
 		if n > 0 {
 			log.Printf("received %d bytes: %q", n, buf[:n])
+
+			var reply []byte
+			cleanBuf := bytes.TrimRight(buf[:n], "\r\n")
+
+			if bytes.EqualFold(cleanBuf, []byte("ping")) {
+				reply = []byte("PONG\n")
+
+			} else {
+				reply = []byte("-ERR unknown command\n")
+			}
+
+			_, err := conn.Write(reply)
+			if err != nil {
+				log.Printf("write error from %s: %v", conn.RemoteAddr(), err)
+				return
+			}
+			log.Printf("sent %d bytes: %q", len(reply), reply)
+
 		}
 
 		if errors.Is(err, io.EOF) {
